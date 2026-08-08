@@ -1,0 +1,6 @@
+downsampled_data_8000
+checkpoint
+myenv
+.ipynb_checkpoints
+__pycache__/
+runs
