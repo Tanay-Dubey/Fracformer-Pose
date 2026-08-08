@@ -15,7 +15,7 @@ from FractureLoader import PelvisDataLoader
 USE_PELVIS = True
 boneName   = 'Pelvis'
 
-model_name          = 'FracFormer_Pose'+ boneName
+model_name          = 'FracFormer_Att'+ boneName
 checkpoint_path      = os.path.join('checkpoint', model_name + '.pth')
 best_checkpoint_path = os.path.join('checkpoint', model_name + '_best.pth')
 
