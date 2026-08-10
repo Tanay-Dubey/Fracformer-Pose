@@ -97,7 +97,7 @@ if __name__ == "__main__":
 
     # Loss and optimizer
     criterion = PoseLoss(w_trans=1.0, w_rot=1.0).to(device)
-    optimizer  = optim.AdamW(model.parameters(), lr=3e-4, weight_decay=5e-4)
+    optimizer  = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=5e-4)
     scheduler  = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=300, eta_min=1e-6)
 
     # Checkpoint loading
@@ -113,6 +113,15 @@ if __name__ == "__main__":
         start_epoch, best_metric, Best_epoch = load_checkpoint(
             model, optimizer, scheduler, checkpoint_path
         )
+        # --- FORCE NEW HYPERPARAMETERS AFTER RESUMING ---
+    if start_epoch > 0:
+        for param_group in optimizer.param_groups:
+            param_group['lr'] = 1e-3        # keep your boosted LR
+            param_group['weight_decay'] = 1e-3   # force new weight decay
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=300, eta_min=1e-6)
+        for _ in range(start_epoch):
+            scheduler.step()
+
 
     niter = 100  # Total number of epochs
     metric_every = 50

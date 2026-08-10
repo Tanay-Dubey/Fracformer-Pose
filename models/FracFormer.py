@@ -344,7 +344,7 @@ class Fracformer(nn.Module):
 
         # Transformer encoder
         self.encoder = nn.ModuleList([
-            EncoderBlock(dim=self.embed_dim, num_heads=6, mlp_ratio=2., qkv_bias=False, qk_scale=None,drop=0., attn_drop=0.)
+            EncoderBlock(dim=self.embed_dim, num_heads=6, mlp_ratio=2., qkv_bias=False, qk_scale=None,drop=0.2, attn_drop=0.2)
             for i in range(self.depth[0])])
 
         self.increase_dim_e = nn.Sequential(
@@ -358,7 +358,7 @@ class Fracformer(nn.Module):
 
         # Fragment Transformer (e.g., 4 layers)
         self.frag_transformer = nn.ModuleList([
-            FragmentBlock(dim=self.embed_dim, num_heads=6, mlp_ratio=2., drop=0.)
+            FragmentBlock(dim=self.embed_dim, num_heads=6, mlp_ratio=2., drop=0.2)
             for _ in range(4) 
         ])
         
