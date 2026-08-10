@@ -87,22 +87,23 @@ if __name__ == "__main__":
     print(f"Training on: Full Pelvis (SA+LI+RI) | {args.num_points} input pts")
 
     train_loader = torch.utils.data.DataLoader(
-        train_dataset, batch_size=128, shuffle=True,
+        train_dataset, batch_size=512, shuffle=True,
         num_workers=4, pin_memory=True, persistent_workers=True
     )
     val_loader = torch.utils.data.DataLoader(
-        val_dataset, batch_size=128, shuffle=False,
+        val_dataset, batch_size=512, shuffle=False,
         num_workers=4, pin_memory=True, persistent_workers=True
     )
 
     # Loss and optimizer
     criterion = PoseLoss(w_trans=1.0, w_rot=1.0).to(device)
-    optimizer  = optim.AdamW(model.parameters(), lr=3e-4, weight_decay=5e-4)
+    optimizer  = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-3)
     scheduler  = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=300, eta_min=1e-6)
 
     # Checkpoint loading
     transfer_checkpoint_path = os.path.join('../fracformer/checkpoint', 'FracFormer_Pelvis_8000-4096_2_best.pth')
 
+        # Checkpoint loading
     if os.path.exists(transfer_checkpoint_path) and not os.path.exists(checkpoint_path):
         print("\n--- Initializing Transfer Learning from Pretrained Model ---")
         start_epoch, best_metric, Best_epoch = load_checkpoint(
@@ -113,6 +114,20 @@ if __name__ == "__main__":
         start_epoch, best_metric, Best_epoch = load_checkpoint(
             model, optimizer, scheduler, checkpoint_path
         )
+        
+    # --- FORCE NEW LEARNING RATE AFTER RESUMING ---
+    # Because load_checkpoint overwrites the optimizer with the old LR (3e-4),
+    # we manually force it to 1e-3 here so you don't lose your 13 epochs of progress.
+    # --- FORCE NEW HYPERPARAMETERS AFTER RESUMING ---
+    if start_epoch > 0:
+        for param_group in optimizer.param_groups:
+            param_group['lr'] = 1e-3        # keep your boosted LR
+            param_group['weight_decay'] = 1e-3   # force new weight decay
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=300, eta_min=1e-6)
+        for _ in range(start_epoch):
+            scheduler.step()
+
+
 
     niter = 100  # Total number of epochs
     metric_every = 50

@@ -235,7 +235,7 @@ class DGCNN_FAPE(nn.Module):
         # ── Optional extra stage (4096 → 2048) ───────────────────────────────
         if len(num_center) == 3:
             self.attn_extra = LocalSelfAttention(
-                in_channels * 2, in_channels, num_heads, dropout
+                in_channels * 2, in_channels, num_heads=1, dropout=dropout
             )
 
         # ── Stage 1: N → num_center[-2]  (e.g. 2048 → 512) ──────────────────
