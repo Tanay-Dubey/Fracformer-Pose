@@ -1,0 +1,1 @@
+ Epoch   TrainLoss     ValLoss    Trans_mm   Rot_deg     CD_mm      PA          LR   GradNorm

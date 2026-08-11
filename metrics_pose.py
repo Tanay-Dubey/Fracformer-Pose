@@ -133,6 +133,9 @@ def compute_pose_metrics(
 ) -> dict:
     """Compute all metrics for a validation batch. Returns per-batch averages.
 
+    Predictions are re-expressed relative to the anchor fragment (slot 0)
+    before computing any errors, matching the Pengwin Challenge convention.
+
     Returns dict with keys:
         trans_mm, rot_deg, cd_mm, pa
     """
@@ -155,38 +158,57 @@ def compute_pose_metrics(
         vm     = valid_mask[b]                        # [21,] bool
         n_v    = vm.float().sum().clamp(min=1)
 
-        # ── 1. Translation error (mm) ────────────────────────────────────
+        # ── Decode raw predicted rotation matrices ────────────────────────
+        R_pred = rot6d_to_matrix(pred_rot6d[b])       # [21, 3, 3]
+        t_pred = pred_trans[b]                        # [21, 3]
+
+        # ── Anchor-frame alignment (Pengwin Challenge convention) ─────────
+        # The GT anchor (slot 0) is already identity by construction in
+        # FracturePose (fixed_frag_id=0). We re-express all predictions
+        # relative to the predicted anchor to cancel any global rigid drift.
+        #   T_anchor_inv = [R_a^T | -R_a^T @ t_a]
+        #   T_rel_i = T_anchor_inv @ T_pred_i
+        R_anchor = R_pred[0]                          # [3, 3]
+        t_anchor = t_pred[0]                          # [3,]
+        R_anchor_inv = R_anchor.T                     # [3, 3]
+        t_anchor_inv = -(R_anchor_inv @ t_anchor)     # [3,]
+
+        # Re-express all 21 slots in the anchor frame
+        # R_rel = R_anchor_inv @ R_pred_i
+        # t_rel = R_anchor_inv @ t_pred_i + t_anchor_inv
+        R_pred_rel = R_anchor_inv.unsqueeze(0) @ R_pred        # [21, 3, 3]
+        t_pred_rel = (R_anchor_inv.unsqueeze(0) @
+                      t_pred.unsqueeze(-1)).squeeze(-1) + t_anchor_inv  # [21, 3]
+
+        # ── GT rotation and translation (anchor already = identity in GT) ─
+        R_gt   = gt_matrix_to_rotation(gt_T[b])      # [21, 3, 3]
         gt_trans = gt_T[b, :, :3, 3]                 # [21, 3]
-        diff_mm  = (pred_trans[b] - gt_trans).norm(dim=-1) * scale  # [21,]
+
+        # ── 1. Translation error (mm) ────────────────────────────────────
+        diff_mm = (t_pred_rel - gt_trans).norm(dim=-1) * scale   # [21,]
         trans_errors.append((diff_mm * vm.float()).sum().item() / n_v.item())
 
         # ── 2. Rotation error (deg) ──────────────────────────────────────
-        R_pred   = rot6d_to_matrix(pred_rot6d[b])    # [21, 3, 3]
-        R_gt     = gt_matrix_to_rotation(gt_T[b])    # [21, 3, 3]
-        rot_err  = geodesic_error_deg(R_pred, R_gt)  # [21,]
+        rot_err = geodesic_error_deg(R_pred_rel, R_gt)           # [21,]
         rot_errors.append((rot_err * vm.float()).sum().item() / n_v.item())
 
-        # ── 3 & 4. CD and PA — need assembled point clouds ──────────────
+        # ── 3 & 4. CD and PA — need assembled point clouds ───────────────
         pts  = Fractures[b]                              # [2048, 3]
-        # Build approximate global_frag_id per point.
-        # 'Label' is frequency-sorted so slot doesn't match bone*7+local exactly.
-        # The BoneLabel is correct; we use BoneLabel * 7 + Label as best estimate.
-        lbls = (BoneLabel[b] * FRAGS_PER_BONE + Label[b]).clamp(max=20)   # [2048,]
+        lbls = (BoneLabel[b] * FRAGS_PER_BONE + Label[b]).clamp(max=20)  # [2048,]
 
-        t_gt_b = gt_T[b, :, :3, 3]                     # [21, 3]
-        # Build 6D cols from GT rotation (first two columns of R_gt)
-        gt_r2cols = R_gt[:, :, :2].permute(0, 2, 1).reshape(21, 6)   # [21, 6]
-        R_gt_full = rot6d_to_matrix(gt_r2cols)           # recompute cleanly
+        # Recompute clean GT rotation for assembly
+        gt_r2cols = R_gt[:, :, :2].permute(0, 2, 1).reshape(21, 6)
+        R_gt_full = rot6d_to_matrix(gt_r2cols)
 
-        pred_assembled = _assemble_points(pts, lbls, R_pred, pred_trans[b])
-        gt_assembled   = _assemble_points(pts, lbls, R_gt_full, t_gt_b)
+        pred_assembled = _assemble_points(pts, lbls, R_pred_rel, t_pred_rel)
+        gt_assembled   = _assemble_points(pts, lbls, R_gt_full,  gt_trans)
 
         cd_list.append(chamfer_distance_mm(pred_assembled, gt_assembled, scale))
 
         pa_list.append(part_accuracy_single(
             pts, lbls,
-            R_pred, pred_trans[b],
-            R_gt,   t_gt_b,
+            R_pred_rel, t_pred_rel,
+            R_gt,       gt_trans,
             vm, pa_threshold,
         ))
 

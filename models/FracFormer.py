@@ -309,7 +309,7 @@ class Fracformer(nn.Module):
         self.bone_id_dim = config.bone_id_dim             # bone one-hot dims (3 for SA/LI/RI)
         self.One_hot_dim = self.num_frag_classes + self.bone_id_dim  # total label dims
         self.in_chans = 3
-        self.depth = [6,8]
+        self.depth = [4,8]
 
         self.step = 2
         self.fold_step = int(pow(self.num_pred // self.num_query, 0.5) + 0.5)
@@ -344,7 +344,7 @@ class Fracformer(nn.Module):
 
         # Transformer encoder
         self.encoder = nn.ModuleList([
-            EncoderBlock(dim=self.embed_dim, num_heads=6, mlp_ratio=2., qkv_bias=False, qk_scale=None,drop=0.2, attn_drop=0.2)
+            EncoderBlock(dim=self.embed_dim, num_heads=6, mlp_ratio=2., qkv_bias=False, qk_scale=None,drop=0., attn_drop=0.)
             for i in range(self.depth[0])])
 
         self.increase_dim_e = nn.Sequential(
@@ -358,8 +358,8 @@ class Fracformer(nn.Module):
 
         # Fragment Transformer (e.g., 4 layers)
         self.frag_transformer = nn.ModuleList([
-            FragmentBlock(dim=self.embed_dim, num_heads=6, mlp_ratio=2., drop=0.2)
-            for _ in range(4) 
+            FragmentBlock(dim=self.embed_dim, num_heads=6, mlp_ratio=2., drop=0.)
+            for _ in range(3) 
         ])
         
         # Pose Regression Head
@@ -451,18 +451,16 @@ class Fracformer(nn.Module):
 
 
 class PoseLoss(nn.Module):
-    """Direct pose regression loss.
+    """Coordinate-space MSE loss — same approach as the Pengwin baseline.
 
-    Combines:
-    - MSE on translation (in normalized space)
-    - Geodesic loss on rotation (converted from 6D via Gram-Schmidt)
-
-    Only computes loss over valid fragment slots (valid_mask == True).
+    Instead of penalising rotation angles and translation vectors directly,
+    we apply the predicted pose to each input point and measure the mean
+    squared distance between the predicted assembled cloud and the GT
+    assembled cloud. This loss is:
+      - Naturally bounded by the point cloud's spatial extent (~0.0-0.1)
+      - Scale-invariant (works in any normalised space)
+      - A single unified number (no w_trans / w_rot weighting needed)
     """
-    def __init__(self, w_trans: float = 1.0, w_rot: float = 1.0):
-        super().__init__()
-        self.w_trans = w_trans
-        self.w_rot   = w_rot
 
     @staticmethod
     def _rot6d_to_matrix(rot6d: torch.Tensor) -> torch.Tensor:
@@ -477,33 +475,46 @@ class PoseLoss(nn.Module):
 
     def forward(
         self,
-        pred_trans: torch.Tensor,    # [B, 21, 3]
-        pred_rot6d: torch.Tensor,    # [B, 21, 6]
-        valid_mask: torch.Tensor,    # [B, 21] bool  (from model)
-        gt_T: torch.Tensor,          # [B, 21, 4, 4] (normalized-space GT)
-        gt_valid: torch.Tensor,      # [B, 21] bool  (from dataloader)
+        pred_trans:    torch.Tensor,   # [B, 21, 3]
+        pred_rot6d:    torch.Tensor,   # [B, 21, 6]
+        valid_mask:    torch.Tensor,   # [B, 21] bool  (from model)
+        gt_T:          torch.Tensor,   # [B, 21, 4, 4] (normalised-space GT)
+        gt_valid:      torch.Tensor,   # [B, 21] bool  (from dataloader)
+        points:        torch.Tensor,   # [B, N, 3]     raw fractured input
+        global_labels: torch.Tensor,   # [B, N]        per-point global frag id (0-20)
     ) -> tuple:
-        """Returns (loss_total, loss_trans, loss_rot) — all scalar tensors."""
-        # Only compute loss where BOTH model and GT agree a fragment is present
-        mask = (valid_mask & gt_valid).float()       # [B, 21]
-        n    = mask.sum().clamp(min=1)
+        """Returns (loss, loss, loss) — 3-value tuple kept for Train.py compatibility."""
+        B, N, _ = points.shape
 
-        # ── Translation loss ─────────────────────────────────────────────
-        gt_trans = gt_T[..., :3, 3]                  # [B, 21, 3]
-        trans_err = ((pred_trans - gt_trans) ** 2).sum(dim=-1)  # [B, 21]
-        loss_trans = (trans_err * mask).sum() / n
+        R_pred = self._rot6d_to_matrix(pred_rot6d)   # [B, 21, 3, 3]
+        R_gt   = gt_T[..., :3, :3]                    # [B, 21, 3, 3]
+        t_pred = pred_trans                            # [B, 21, 3]
+        t_gt   = gt_T[..., :3, 3]                     # [B, 21, 3]
 
-        # ── Rotation loss (geodesic) ──────────────────────────────────────
-        R_pred = self._rot6d_to_matrix(pred_rot6d)  # [B, 21, 3, 3]
-        R_gt   = gt_T[..., :3, :3]                   # [B, 21, 3, 3]
-        R_rel  = torch.matmul(R_pred, R_gt.transpose(-1, -2))
-        trace  = R_rel[..., 0, 0] + R_rel[..., 1, 1] + R_rel[..., 2, 2]
-        cos_a  = torch.clamp((trace - 1.0) / 2.0, -1.0 + 1e-6, 1.0 - 1e-6)
-        angle  = torch.acos(cos_a)                   # [B, 21]  radians
-        loss_rot = (angle * mask).sum() / n
+        # Per-point validity mask
+        valid_both = valid_mask & gt_valid             # [B, 21]
 
-        loss_total = self.w_trans * loss_trans + self.w_rot * loss_rot
-        return loss_total, loss_trans, loss_rot
+        # Vectorised gather: look up each point's fragment R and t
+        lbl  = global_labels.clamp(0, 20)             # [B, N]
+        bidx = torch.arange(B, device=lbl.device).unsqueeze(1).expand(B, N)
+
+        R_pp = R_pred[bidx, lbl]                      # [B, N, 3, 3]
+        t_pp = t_pred[bidx, lbl]                      # [B, N, 3]
+        R_gp = R_gt[bidx, lbl]                        # [B, N, 3, 3]
+        t_gp = t_gt[bidx, lbl]                        # [B, N, 3]
+
+        # Apply transforms:  p_new = R @ p + t
+        pred_assembled = (R_pp @ points.unsqueeze(-1)).squeeze(-1) + t_pp
+        gt_assembled   = (R_gp @ points.unsqueeze(-1)).squeeze(-1) + t_gp
+
+        # Mask out invalid fragment points
+        pt_valid = valid_both[bidx, lbl].float()      # [B, N]
+        n_valid  = pt_valid.sum().clamp(min=1)
+
+        sq_err = ((pred_assembled - gt_assembled) ** 2).sum(dim=-1)  # [B, N]
+        loss   = (sq_err * pt_valid).sum() / n_valid
+
+        return loss, loss, loss
 
 """
 #=============================================
