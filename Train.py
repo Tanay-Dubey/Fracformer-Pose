@@ -15,7 +15,7 @@ from FractureLoader import PelvisDataLoader
 USE_PELVIS = True
 boneName   = 'Pelvis'
 
-model_name          = 'FracFormer_Pose'+ boneName
+model_name          = 'FracFormer_Pose2'
 checkpoint_path      = os.path.join('checkpoint', model_name + '.pth')
 best_checkpoint_path = os.path.join('checkpoint', model_name + '_best.pth')
 
@@ -49,13 +49,18 @@ def load_checkpoint(model, optimizer, scheduler, checkpoint_path, is_transfer_le
             return 0, float('inf'), 0
 
         # Only load optimizer/scheduler if we are resuming the same training run
-        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-        start_epoch = checkpoint['epoch'] + 1
-        best_metric = checkpoint.get('best_metric', float('inf'))
-        Best_epoch  = checkpoint.get('best_epoch', 0)
-        print(f"Checkpoint loaded perfectly. Resuming from epoch {start_epoch}")
-        return start_epoch, best_metric, Best_epoch
+        try:
+            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+            scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+            start_epoch = checkpoint['epoch'] + 1
+            best_metric = checkpoint.get('best_metric', float('inf'))
+            Best_epoch  = checkpoint.get('best_epoch', 0)
+            print(f"Checkpoint loaded perfectly. Resuming from epoch {start_epoch}")
+            return start_epoch, best_metric, Best_epoch
+        except ValueError as e:
+            print(f"Warning: Optimizer state mismatch (likely due to architecture change).")
+            print(f"Skipping optimizer load. Starting fresh training with loaded weights.")
+            return 0, float('inf'), 0
     else:
         print("No checkpoint found, starting from scratch.")
         return 0, float('inf'), 0
@@ -88,20 +93,20 @@ if __name__ == "__main__":
 
     train_loader = torch.utils.data.DataLoader(
         train_dataset, batch_size=128, shuffle=True,
-        num_workers=4, pin_memory=True, persistent_workers=True
+        num_workers=5, pin_memory=True, persistent_workers=True
     )
     val_loader = torch.utils.data.DataLoader(
         val_dataset, batch_size=128, shuffle=False,
-        num_workers=4, pin_memory=True, persistent_workers=True
+        num_workers=5, pin_memory=True, persistent_workers=True
     )
 
     # Loss and optimizer
-    criterion = PoseLoss(w_trans=1.0, w_rot=1.0).to(device)
-    optimizer  = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=5e-4)
+    criterion = PoseLoss().to(device)
+    optimizer  = optim.AdamW(model.parameters(), lr=5e-4, weight_decay=5e-4)
     scheduler  = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=300, eta_min=1e-6)
 
     # Checkpoint loading
-    transfer_checkpoint_path = os.path.join('../fracformer/checkpoint', 'FracFormer_Pelvis_8000-4096_2_best.pth')
+    transfer_checkpoint_path = os.path.join('checkpoint', 'FracFormer_PosePelvis_best.pth')
 
     if os.path.exists(transfer_checkpoint_path) and not os.path.exists(checkpoint_path):
         print("\n--- Initializing Transfer Learning from Pretrained Model ---")
@@ -113,20 +118,35 @@ if __name__ == "__main__":
         start_epoch, best_metric, Best_epoch = load_checkpoint(
             model, optimizer, scheduler, checkpoint_path
         )
-        # --- FORCE NEW HYPERPARAMETERS AFTER RESUMING ---
+        
+    # --- FORCE NEW LEARNING RATE AFTER RESUMING ---
+    # Because load_checkpoint overwrites the optimizer with the old LR (3e-4),
+    # we manually force it to 1e-3 here so you don't lose your 13 epochs of progress.
     if start_epoch > 0:
         for param_group in optimizer.param_groups:
-            param_group['lr'] = 1e-3        # keep your boosted LR
-            param_group['weight_decay'] = 1e-3   # force new weight decay
+            param_group['lr'] = 5e-4
+        # Re-initialize the scheduler to decay from 1e-3 over the remaining epochs
         scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=300, eta_min=1e-6)
+        # Advance the scheduler to the current epoch
         for _ in range(start_epoch):
             scheduler.step()
-
 
     niter = 100  # Total number of epochs
     metric_every = 50
 
     writer = SummaryWriter(log_dir=os.path.join('runs', model_name))
+
+    # Text log file — one line per epoch with all metrics
+    os.makedirs('logs', exist_ok=True)
+    log_file_path = os.path.join('logs', f'{model_name}_training_log.txt')
+    log_file = open(log_file_path, 'a')  # append so resume doesn't erase history
+    if os.path.getsize(log_file_path) == 0:  # write header only for new files
+        log_file.write(
+            f"{'Epoch':>6}  {'TrainLoss':>10}  {'ValLoss':>10}  "
+            f"{'Trans_mm':>10}  {'Rot_deg':>8}  {'CD_mm':>8}  {'PA':>6}  "
+            f"{'LR':>10}  {'GradNorm':>9}\n"
+        )
+        log_file.flush()
 
     epoch_bar = tqdm(range(start_epoch, niter), desc="Training", unit="epoch",
                      dynamic_ncols=True, colour="cyan")
@@ -160,12 +180,16 @@ if __name__ == "__main__":
             encoded_bone   = torch.nn.functional.one_hot(bone_idx, num_classes=3).float()
             Fractures_label = torch.cat((Fractures, encoded_label, encoded_bone), dim=2).contiguous()
 
+            # Build global fragment id per point: BoneLabel * 7 + Label
+            global_labels = (BoneLabel * 7 + label_idx).clamp(0, 20)  # [B, N]
+
             # Forward pass → (trans, rot_6d, valid_mask)
             pred_trans, pred_rot6d, valid_mask = model(Fractures_label)
 
             # Loss
             loss, loss_trans, loss_rot = criterion(
-                pred_trans, pred_rot6d, valid_mask, gt_T, gt_valid
+                pred_trans, pred_rot6d, valid_mask, gt_T, gt_valid,
+                Fractures, global_labels
             )
 
             loss.backward()
@@ -184,8 +208,6 @@ if __name__ == "__main__":
 
             batch_bar.set_postfix(
                 loss=f"{loss.item():.4f}",
-                trans=f"{loss_trans.item():.4f}",
-                rot=f"{loss_rot.item():.4f}",
                 lr=f"{scheduler.get_last_lr()[0]:.2e}",
             )
 
@@ -215,16 +237,19 @@ if __name__ == "__main__":
                 gt_T       = batch['gt_transforms'].to(device)
                 gt_valid   = batch['gt_valid_mask'].to(device)
 
-                label_idx      = Label.clamp(0, args.num_frag_classes - 1)
-                encoded_label  = torch.nn.functional.one_hot(label_idx, num_classes=args.num_frag_classes).float()
+                label_idx_v    = Label.clamp(0, args.num_frag_classes - 1)
+                encoded_label  = torch.nn.functional.one_hot(label_idx_v, num_classes=args.num_frag_classes).float()
                 bone_idx       = BoneLabel.clamp(0, 2)
                 encoded_bone   = torch.nn.functional.one_hot(bone_idx, num_classes=3).float()
                 Fractures_label = torch.cat((Fractures, encoded_label, encoded_bone), dim=2).contiguous()
 
+                global_labels_v = (BoneLabel * 7 + label_idx_v).clamp(0, 20)  # [B, N]
+
                 pred_trans, pred_rot6d, valid_mask = model(Fractures_label)
 
                 loss, loss_trans, loss_rot = criterion(
-                    pred_trans, pred_rot6d, valid_mask, gt_T, gt_valid
+                    pred_trans, pred_rot6d, valid_mask, gt_T, gt_valid,
+                    Fractures, global_labels_v
                 )
 
                 val_loss    += loss.item()
@@ -280,6 +305,19 @@ if __name__ == "__main__":
             grad=f"{grad_norm.item():.2f}",
             lr=f"{scheduler.get_last_lr()[0]:.2e}",
         )
+
+        # Write epoch summary to text log
+        current_lr = scheduler.get_last_lr()[0]
+        log_trans = avg_trans if val_metrics_list else float('nan')
+        log_rot   = avg_rot   if val_metrics_list else float('nan')
+        log_cd    = avg_cd    if val_metrics_list else float('nan')
+        log_pa    = avg_pa    if val_metrics_list else float('nan')
+        log_file.write(
+            f"{epoch+1:>6}  {avg_train_loss:>10.4f}  {avg_val_loss:>10.4f}  "
+            f"{log_trans:>10.2f}  {log_rot:>8.2f}  {log_cd:>8.2f}  {log_pa:>6.3f}  "
+            f"{current_lr:>10.2e}  {grad_norm.item():>9.2f}\n"
+        )
+        log_file.flush()
 
         scheduler.step()
         save_checkpoint(model, optimizer, scheduler, epoch,
