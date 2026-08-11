@@ -4,3 +4,4 @@ myenv
 .ipynb_checkpoints
 __pycache__/
 runs
+logs
